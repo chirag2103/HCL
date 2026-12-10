@@ -126,6 +126,17 @@ The browser board refreshes as the batches step through AWS and displays the act
 
 Show the full Olist dashboard separately for production-sized volumes and the partition-pruning result. Start the live command at the beginning of the presentation so the workflow can progress while you explain the architecture.
 
+### Present the full Olist pipeline live
+
+Use the [full-data panel script](scripts/panel-demo.ps1) for Batch 1, Batch 2, and a replay of the exact Batch 2 files. It reads the existing full dataset from `data/olist-batches`. Prepare an empty panel stack before judging, then start the run once the panel is ready.
+
+```powershell
+.\scripts\panel-demo.ps1 -Mode Prepare
+.\scripts\panel-demo.ps1 -Mode Run
+```
+
+The script defaults to the `hcl` profile and Sydney. It prints the Step Functions console link, each batch's results, the quarantine reasons, the exact DLQ probe, and the Athena bytes-scanned comparison. Evidence is saved in `reports/panel/`. For a separate rehearsal or second presentation, use a fresh name such as `-Environment panel2` on both commands. An empty warehouse lets judges see the pending orders before the late payments arrive.
+
 ### Use a dedicated analyst role
 
 Deploy [the analyst role template](infra/analyst-access.yaml) with the intended ChronosLedger stack's `AnalystPolicyArn` and the exact ARN of an existing IAM role approved to assume it. This creates a separate role for temporary analyst sessions. The analyst workgroup can query silver and gold, and its only S3 write prefix is `query-results/analyst/`.
