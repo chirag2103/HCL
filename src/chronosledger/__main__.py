@@ -2,8 +2,11 @@ import argparse
 import json
 import sys
 import time
+import webbrowser
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -14,6 +17,7 @@ from .contracts import (
     MAX_SHARD_BYTES, InvalidInput, execution_name, json_bytes, manifest_files, run_id, sha256,
 )
 from .fixture import write_fixture
+from .live_board import LiveBoard
 from .query import Athena, QueryFailed, active_queries
 from .runs import RunStore, now_ms
 from .sql import bootstrap, literal
@@ -28,13 +32,16 @@ FROM fact_order_reconciliation"""
 class Project:
     def __init__(self, args):
         self.session = boto3.Session(profile_name=args.profile, region_name=args.region)
+        self.clients = {}
         stack = self.client("cloudformation").describe_stacks(StackName=args.stack)["Stacks"][0]
         self.outputs = {item["OutputKey"]: item["OutputValue"] for item in stack["Outputs"]}
         self.bucket = self.outputs["LakeBucket"]
         self.workflow = self.outputs["WorkflowArn"]
 
     def client(self, service):
-        return self.session.client(service)
+        if service not in self.clients:
+            self.clients[service] = self.session.client(service)
+        return self.clients[service]
 
     def store(self):
         return RunStore(self.client("dynamodb"), self.outputs["RunTableName"])
@@ -93,7 +100,7 @@ def execution_status(project, identifier, attempt):
         raise
 
 
-def status(project, identifier, wait):
+def status(project, identifier, wait, *, on_update=None):
     identifier = run_id(identifier)
     store = project.store()
     deadline = time.monotonic() + 1900
@@ -104,6 +111,8 @@ def status(project, identifier, wait):
             if execution in {"FAILED", "TIMED_OUT", "ABORTED"}:
                 item["execution_status"] = execution
                 item["status"] = "FAILED"
+        if on_update:
+            on_update(item)
         if not wait or item["status"] in {"SUCCEEDED", "FAILED"}:
             return {key: value for key, value in item.items() if key not in {"pk", "files"}}
         if time.monotonic() >= deadline:
@@ -229,6 +238,77 @@ def dlq(project):
     return result["Attributes"]
 
 
+def live_demo(project, args):
+    identifier = "live-" + uuid4().hex[:12]
+    directory = args.output_dir.resolve() / identifier
+    audit = write_fixture(directory / "fixture", prefix=f"{identifier}-")
+    titles = [("Batch 1", "b1"), ("Batch 2", "b2")]
+    if args.replay:
+        titles.append(("Batch 2 replay", "replay"))
+    board = LiveBoard(directory / "index.html", identifier, titles, project.workflow)
+    print(f"Live demo board: {board.path}", flush=True)
+    if args.open_browser:
+        webbrowser.open(board.path.as_uri())
+    athena = project.athena()
+    ids = ", ".join(literal(order) for order in audit["order_ids"])
+    query = f"""SELECT order_id, reconciliation_status, expected_total, paid_total
+FROM fact_order_reconciliation WHERE order_id IN ({ids}) ORDER BY order_id"""
+    previous = None
+    query_ids = {}
+    try:
+        for index, run in enumerate(board.runs):
+            current = run["id"]
+            board.message = f'{run["title"]} is running'
+            board.update(index, "Uploading to S3")
+            batch_dir = directory / "fixture" / ("batch1" if index == 0 else "batch2")
+            upload(project, SimpleNamespace(run_id=current, batch_dir=batch_dir, after_run=previous))
+
+            def show(item):
+                board.update(
+                    index, item["status"].replace("_", " ").title(), item.get("phase", ""),
+                    queries=item.get("queries", {}), counts=item.get("counts", {}),
+                )
+
+            state = status(project, current, True, on_update=show)
+            if state["status"] != "SUCCEEDED":
+                reason = state.get("last_error") or state.get("execution_status") or state["status"]
+                raise InvalidInput(f"{current} did not complete: {reason}")
+            expected_quarantine = 0 if index == 0 else len(audit["injected_invalid"])
+            if state["counts"]["quarantined"] != expected_quarantine:
+                raise InvalidInput(f"{current} had an unexpected quarantine count")
+
+            board.update(index, "Reading Athena results", "fact_order_reconciliation")
+            result = athena.run(query)
+            query_ids[current] = result["query_id"]
+            rows = result["rows"]
+            cohort = audit["pending_demo_orders"]
+            actual = {row["order_id"]: row["reconciliation_status"] for row in rows if row["order_id"] in cohort}
+            expected = dict.fromkeys(cohort, "UNPAID_PENDING") if index == 0 else cohort
+            if actual != expected:
+                raise InvalidInput(f"{current} did not produce the expected reconciliation statuses")
+            if index == 2 and rows != board.results[1]:
+                raise InvalidInput(f"{current} changed the fixture results")
+            board.results[index] = rows
+            board.update(index, "Verified")
+            previous = current
+    except (InvalidInput, QueryFailed, BotoCoreError, ClientError, OSError, KeyboardInterrupt) as error:
+        board.error = True
+        board.message = str(error) or "Local monitoring stopped. Check the AWS execution for progress."
+        raise
+    else:
+        board.message = (
+            "Both batches verified. Replay unchanged." if args.replay else "Both batches verified."
+        )
+    finally:
+        board.finished = True
+        board.save()
+    summary = {"board": str(board.path), "query_ids": query_ids, "runs": list(query_ids)}
+    (directory / "results.json").write_bytes(json_bytes({
+        **summary, "rows": {board.runs[index]["id"]: rows for index, rows in board.results.items()},
+    }))
+    return summary
+
+
 def parser():
     root = argparse.ArgumentParser(prog="python -m chronosledger")
     root.add_argument("--stack", default="chronosledger-dev")
@@ -242,6 +322,10 @@ def parser():
     build.add_argument("--seed", default=42, type=int)
     cmds.add_parser("fixture").add_argument("--output", required=True, type=Path)
     cmds.add_parser("bootstrap")
+    live = cmds.add_parser("live-demo", help="Run isolated fixture batches and show a live board")
+    live.add_argument("--output-dir", type=Path, default=Path("reports/live-demo"))
+    live.add_argument("--open", dest="open_browser", action="store_true")
+    live.add_argument("--replay", action="store_true")
 
     send = cmds.add_parser("upload")
     send.add_argument("--batch-dir", required=True, type=Path)
@@ -275,7 +359,11 @@ def execute(args):
         return write_fixture(args.output)
     if action == "check-replay":
         return check_replay(read_json(args.before), read_json(args.after))
+    if action == "live-demo" and args.stack == "chronosledger-demo":
+        raise InvalidInput("Use a development stack to keep fixtures out of the full Olist demo stack")
     project = Project(args)
+    if action == "live-demo":
+        return live_demo(project, args)
     if action == "bootstrap":
         athena = project.athena()
         return [athena.run(statement, results=False) for statement in bootstrap(project.bucket)]

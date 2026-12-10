@@ -1,3 +1,4 @@
+import csv
 import json
 from decimal import Decimal
 
@@ -6,7 +7,7 @@ import pytest
 
 from chronosledger.batches import csv_line, prepare
 from chronosledger.contracts import ENTITIES, InvalidInput, manifest_files, sha256
-from chronosledger.fixture import fixture
+from chronosledger.fixture import fixture, write_fixture
 from chronosledger.sql import FACT, KPI, PERIOD, bootstrap, make_query
 from chronosledger.validation import classify_csv
 
@@ -177,3 +178,21 @@ def test_generator_is_seeded_and_does_not_release_holdbacks_twice(tmp_path):
         assert (tmp_path / "a" / batch / "batch.json").read_bytes() == (
             tmp_path / "b" / batch / "batch.json"
         ).read_bytes()
+
+
+def test_live_fixtures_isolate_sessions_and_preserve_delayed_payment_keys(tmp_path):
+    first = write_fixture(tmp_path / "first", prefix="live-a-")
+    second = write_fixture(tmp_path / "second", prefix="live-b-")
+    assert set(first["order_ids"]).isdisjoint(second["order_ids"])
+    directory = tmp_path / "first"
+
+    def rows(batch, entity):
+        with (directory / batch / entity / "part-0001.csv").open(encoding="utf-8", newline="") as file:
+            return list(csv.DictReader(file))
+
+    orders = {row["order_id"] for row in rows("batch1", "orders")}
+    payments = {row["order_id"] for row in rows("batch2", "payments")}
+    pending = set(first["pending_demo_orders"])
+    assert pending == {"live-a-late-a", "live-a-late-b"}
+    assert pending <= orders & payments
+    assert first["order_ids"] == sorted(orders | {"live-a-parent-later", "live-a-orphan"})

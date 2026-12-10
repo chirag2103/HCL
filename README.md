@@ -114,6 +114,18 @@ Set the console region to the region where you deployed. Open the CloudFormation
 
 The Step Functions execution is the main live view for a batch. Bronze validation happens before SQL starts. Batch 2 follows Batch 1 so the judge can see the status transition.
 
+### Start a live panel demo
+
+Run this command in the project directory when the panel is ready. It uses the existing Sydney development stack and creates new fixture order IDs for each presentation.
+
+```powershell
+.\.venv\Scripts\python.exe -m chronosledger --profile hcl --region ap-southeast-2 live-demo --open
+```
+
+The browser board refreshes as the batches step through AWS and displays the actual Athena results as soon as each batch finishes. Use **Open Step Functions execution** on either batch to show the cloud workflow. The terminal prints the board's path if your browser does not open on its own. The first batch shows the two fixture orders as pending. The second shows one match, one amount mismatch, and two quarantined rows. Add `--replay` if the walkthrough has time to verify an additional Batch 2 upload. Each run writes its own board and results under `reports/live-demo/`.
+
+Show the full Olist dashboard separately for production-sized volumes and the partition-pruning result. Start the live command at the beginning of the presentation so the workflow can progress while you explain the architecture.
+
 ### Use a dedicated analyst role
 
 Deploy [the analyst role template](infra/analyst-access.yaml) with the intended ChronosLedger stack's `AnalystPolicyArn` and the exact ARN of an existing IAM role approved to assume it. This creates a separate role for temporary analyst sessions. The analyst workgroup can query silver and gold, and its only S3 write prefix is `query-results/analyst/`.

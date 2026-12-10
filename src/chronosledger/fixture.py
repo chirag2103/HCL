@@ -71,13 +71,32 @@ def fixture():
     return first, second, tags, pending
 
 
-def write_fixture(directory):
+def write_fixture(directory, prefix=""):
     first, second, tags, pending = fixture()
+    order_ids = {row["order_id"] for batch in (first, second) for row in batch["orders"]}
+    order_ids.add("orphan")
+    if prefix:
+        for batch in (first, second):
+            for entity, rows in batch.items():
+                batch[entity] = [
+                    {
+                        key: prefix + value if value and key in {
+                            "order_id", "customer_id", "customer_unique_id",
+                        } else value
+                        for key, value in row.items()
+                    }
+                    for row in rows
+                ]
     directory.mkdir(parents=True, exist_ok=False)
     for batch, data, anomalies in ((1, first, {}), (2, second, tags)):
         path = directory / f"batch{batch}"
         files, injected = write_batch(path, data, anomalies)
         (path / "batch.json").write_bytes(json_bytes({"batch": batch, "files": files}))
-    audit = {"pending_demo_orders": pending, "injected_invalid": injected, "orphan_order_ids": ["orphan"]}
+    audit = {
+        "pending_demo_orders": {prefix + key: value for key, value in pending.items()},
+        "injected_invalid": injected,
+        "orphan_order_ids": [prefix + "orphan"],
+        "order_ids": sorted(prefix + key for key in order_ids),
+    }
     (directory / "audit.json").write_bytes(json_bytes(audit))
     return audit
