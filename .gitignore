@@ -1,0 +1,10 @@
+.aws-sam/
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+samconfig.toml
+data/
+reports/
+.env
+

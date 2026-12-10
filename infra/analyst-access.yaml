@@ -1,0 +1,40 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: ChronosLedger analyst role for scoped, temporary AWS sessions.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    must:
+      - Use the analyst policy output from the intended ChronosLedger stack.
+
+Parameters:
+  TrustedRoleArn:
+    Type: String
+    AllowedPattern: 'arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]+'
+  AnalystPolicyArn:
+    Type: String
+    AllowedPattern: 'arn:aws[a-z-]*:iam::[0-9]{12}:policy/[A-Za-z0-9+=,.@_/-]+'
+
+Resources:
+  AnalystRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Let a named team role open a separate session for query-only access.
+        must:
+          - Trust a specific IAM role.
+          - Attach only the ChronosLedger analyst policy.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref TrustedRoleArn
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Ref AnalystPolicyArn
+
+Outputs:
+  AnalystRoleArn:
+    Value: !GetAtt AnalystRole.Arn

@@ -1,0 +1,205 @@
+{
+  "Comment": "Validate a manifest, serialize lakehouse writes, and record reconciliation progress",
+  "StartAt": "Initialize",
+  "TimeoutSeconds": 1800,
+  "States": {
+    "Initialize": {
+      "Type": "Pass",
+      "Parameters": {
+        "run_id.$": "$.run_id",
+        "attempt.$": "$.attempt",
+        "polls": 0
+      },
+      "Next": "CheckReadiness"
+    },
+    "CheckReadiness": {
+      "Type": "Task",
+      "Resource": "arn:${Partition}:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ControlFunctionArn}",
+        "Payload": {"action": "check", "run_id.$": "$.run_id", "attempt.$": "$.attempt"}
+      },
+      "ResultSelector": {"value.$": "$.Payload"},
+      "ResultPath": "$.readiness",
+      "Retry": [{
+        "ErrorEquals": ["Lambda.ServiceException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+        "IntervalSeconds": 2,
+        "MaxAttempts": 3,
+        "BackoffRate": 2
+      }],
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "MarkFailed"}],
+      "Next": "Ready"
+    },
+    "Ready": {
+      "Type": "Choice",
+      "Choices": [
+        {"Variable": "$.readiness.value.ready", "BooleanEquals": true, "Next": "ProcessWarehouse"},
+        {"Variable": "$.polls", "NumericGreaterThanEquals": 60, "Next": "ReadinessExpired"}
+      ],
+      "Default": "WaitForFiles"
+    },
+    "WaitForFiles": {"Type": "Wait", "Seconds": 5, "Next": "CountPoll"},
+    "CountPoll": {
+      "Type": "Pass",
+      "Parameters": {
+        "run_id.$": "$.run_id",
+        "attempt.$": "$.attempt",
+        "polls.$": "States.MathAdd($.polls, 1)"
+      },
+      "Next": "CheckReadiness"
+    },
+    "ReadinessExpired": {
+      "Type": "Pass",
+      "Parameters": {"Error": "BatchNotReady", "Cause.$": "$.readiness.value.reason"},
+      "ResultPath": "$.failure",
+      "Next": "MarkFailed"
+    },
+    "ProcessWarehouse": {
+      "Type": "Map",
+      "ItemsPath": "$.readiness.value.steps",
+      "MaxConcurrency": 1,
+      "ItemSelector": {
+        "run_id.$": "$.run_id",
+        "attempt.$": "$.attempt",
+        "step.$": "$$.Map.Item.Value"
+      },
+      "ResultPath": null,
+      "ItemProcessor": {
+        "ProcessorConfig": {"Mode": "INLINE"},
+        "StartAt": "PrepareQuery",
+        "States": {
+          "PrepareQuery": {
+            "Type": "Task",
+            "Resource": "arn:${Partition}:states:::lambda:invoke",
+            "Parameters": {
+              "FunctionName": "${ControlFunctionArn}",
+              "Payload": {
+                "action": "query", "run_id.$": "$.run_id", "attempt.$": "$.attempt",
+                "step.$": "$.step"
+              }
+            },
+            "ResultSelector": {"sql.$": "$.Payload.sql", "request_token.$": "$.Payload.request_token"},
+            "ResultPath": "$.statement",
+            "Next": "SubmitQuery"
+          },
+          "SubmitQuery": {
+            "Type": "Task",
+            "Resource": "arn:${Partition}:states:::athena:startQueryExecution",
+            "Parameters": {
+              "WorkGroup": "${AthenaWorkGroup}",
+              "QueryExecutionContext": {"Database": "${DatabaseName}", "Catalog": "AwsDataCatalog"},
+              "QueryString.$": "$.statement.sql",
+              "ClientRequestToken.$": "$.statement.request_token"
+            },
+            "ResultPath": "$.query",
+            "Retry": [{
+              "ErrorEquals": ["Athena.InternalServerException", "Athena.TooManyRequestsException"],
+              "IntervalSeconds": 2,
+              "MaxAttempts": 3,
+              "BackoffRate": 2
+            }],
+            "Next": "RecordQueryId"
+          },
+          "RecordQueryId": {
+            "Type": "Task",
+            "Resource": "arn:${Partition}:states:::lambda:invoke",
+            "Parameters": {
+              "FunctionName": "${ControlFunctionArn}",
+              "Payload": {
+                "action": "progress", "run_id.$": "$.run_id", "attempt.$": "$.attempt",
+                "step.$": "$.step", "query_id.$": "$.query.QueryExecutionId", "state": "SUBMITTED"
+              }
+            },
+            "ResultPath": null,
+            "Next": "ReadQueryStatus"
+          },
+          "ReadQueryStatus": {
+            "Type": "Task",
+            "Resource": "arn:${Partition}:states:::aws-sdk:athena:getQueryExecution",
+            "Parameters": {"QueryExecutionId.$": "$.query.QueryExecutionId"},
+            "ResultSelector": {"execution.$": "$.QueryExecution"},
+            "ResultPath": "$.query_status",
+            "Retry": [{
+              "ErrorEquals": ["Athena.InternalServerException", "Athena.TooManyRequestsException"],
+              "IntervalSeconds": 2,
+              "MaxAttempts": 3,
+              "BackoffRate": 2
+            }],
+            "Next": "QueryFinished"
+          },
+          "QueryFinished": {
+            "Type": "Choice",
+            "Choices": [
+              {"Variable": "$.query_status.execution.Status.State", "StringEquals": "SUCCEEDED", "Next": "RecordSuccess"},
+              {"Variable": "$.query_status.execution.Status.State", "StringEquals": "FAILED", "Next": "RecordFailure"},
+              {"Variable": "$.query_status.execution.Status.State", "StringEquals": "CANCELLED", "Next": "RecordFailure"}
+            ],
+            "Default": "WaitForQuery"
+          },
+          "WaitForQuery": {"Type": "Wait", "Seconds": 3, "Next": "ReadQueryStatus"},
+          "RecordSuccess": {
+            "Type": "Task",
+            "Resource": "arn:${Partition}:states:::lambda:invoke",
+            "Parameters": {
+              "FunctionName": "${ControlFunctionArn}",
+              "Payload": {
+                "action": "progress", "run_id.$": "$.run_id", "attempt.$": "$.attempt",
+                "step.$": "$.step", "query_id.$": "$.query.QueryExecutionId", "state": "SUCCEEDED",
+                "execution.$": "$.query_status.execution"
+              }
+            },
+            "ResultPath": null,
+            "End": true
+          },
+          "RecordFailure": {
+            "Type": "Task",
+            "Resource": "arn:${Partition}:states:::lambda:invoke",
+            "Parameters": {
+              "FunctionName": "${ControlFunctionArn}",
+              "Payload": {
+                "action": "progress", "run_id.$": "$.run_id", "attempt.$": "$.attempt",
+                "step.$": "$.step", "query_id.$": "$.query.QueryExecutionId",
+                "state.$": "$.query_status.execution.Status.State", "status.$": "$.query_status.execution.Status"
+              }
+            },
+            "ResultPath": null,
+            "Next": "AthenaFailed"
+          },
+          "AthenaFailed": {
+            "Type": "Fail",
+            "Error": "AthenaQueryFailed",
+            "CausePath": "States.JsonToString($.query_status.execution.Status)"
+          }
+        }
+      },
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "MarkFailed"}],
+      "Next": "MarkSucceeded"
+    },
+    "MarkSucceeded": {
+      "Type": "Task",
+      "Resource": "arn:${Partition}:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ControlFunctionArn}",
+        "Payload": {"action": "succeed", "run_id.$": "$.run_id", "attempt.$": "$.attempt"}
+      },
+      "ResultPath": null,
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "MarkFailed"}],
+      "Next": "Done"
+    },
+    "MarkFailed": {
+      "Type": "Task",
+      "Resource": "arn:${Partition}:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ControlFunctionArn}",
+        "Payload": {
+          "action": "fail", "run_id.$": "$.run_id", "attempt.$": "$.attempt",
+          "failure.$": "$.failure"
+        }
+      },
+      "ResultPath": null,
+      "Next": "Failed"
+    },
+    "Done": {"Type": "Succeed"},
+    "Failed": {"Type": "Fail", "Error": "BatchFailed", "CausePath": "States.JsonToString($.failure)"}
+  }
+}

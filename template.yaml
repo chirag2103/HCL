@@ -1,0 +1,423 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: ChronosLedger event-driven Olist reconciliation
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedPattern: '[a-z][a-z0-9]{0,10}'
+  BudgetEmail:
+    Type: String
+    Default: ''
+    Description: Optional billing contact for a USD 10 monthly budget and DLQ notifications.
+
+Conditions:
+  NotifyOwner: !Not [!Equals [!Ref BudgetEmail, '']]
+
+Globals:
+  Function:
+    Runtime: python3.13
+    MemorySize: 512
+    CodeUri: src/
+    Environment:
+      Variables:
+        LAKE_BUCKET: !Ref LakeBucket
+        METRIC_NAMESPACE: !Sub 'ChronosLedger/${AWS::StackName}'
+
+Resources:
+  LakeBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: QueuePolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'chronosledger-${AWS::AccountId}-${AWS::Region}-${Environment}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - {Id: BronzeRetention, Status: Enabled, Prefix: bronze/, ExpirationInDays: 30}
+          - {Id: ReceiptRetention, Status: Enabled, Prefix: control/receipts/, ExpirationInDays: 30}
+          - {Id: StagingRetention, Status: Enabled, Prefix: staging/, ExpirationInDays: 7}
+          - {Id: ResultsRetention, Status: Enabled, Prefix: query-results/, ExpirationInDays: 7}
+          - Id: IncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt IngestionQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - {Name: prefix, Value: bronze/}
+
+  LakeBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref LakeBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTls
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt LakeBucket.Arn
+              - !Sub '${LakeBucket.Arn}/*'
+            Condition:
+              Bool: {'aws:SecureTransport': 'false'}
+          - Sid: RequireCreateOnlyBronzeUploads
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${LakeBucket.Arn}/bronze/*'
+            Condition:
+              'Null': {'s3:if-none-match': 'true'}
+
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  IngestionQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 120
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: 5
+
+  QueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref IngestionQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: s3.amazonaws.com}
+            Action: sqs:SendMessage
+            Resource: !GetAtt IngestionQueue.Arn
+            Condition:
+              ArnEquals:
+                'aws:SourceArn': !Sub 'arn:${AWS::Partition}:s3:::chronosledger-${AWS::AccountId}-${AWS::Region}-${Environment}'
+              StringEquals:
+                'aws:SourceAccount': !Ref AWS::AccountId
+
+  RunTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+
+  Catalog:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub 'chronosledger_${Environment}'
+
+  Warehouse:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-warehouse'
+      WorkGroupConfiguration:
+        EngineVersion: {SelectedEngineVersion: Athena engine version 3}
+        BytesScannedCutoffPerQuery: 1000000000
+        EnforceWorkGroupConfiguration: true
+        PublishCloudWatchMetricsEnabled: true
+        ResultConfiguration:
+          OutputLocation: !Sub 's3://${LakeBucket}/query-results/warehouse/'
+          EncryptionConfiguration: {EncryptionOption: SSE_S3}
+
+  AnalystWorkGroup:
+    Type: AWS::Athena::WorkGroup
+    Properties:
+      Name: !Sub '${AWS::StackName}-analyst'
+      WorkGroupConfiguration:
+        EngineVersion: {SelectedEngineVersion: Athena engine version 3}
+        BytesScannedCutoffPerQuery: 1000000000
+        EnforceWorkGroupConfiguration: true
+        ResultConfiguration:
+          OutputLocation: !Sub 's3://${LakeBucket}/query-results/analyst/'
+          EncryptionConfiguration: {EncryptionOption: SSE_S3}
+
+  IngestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'chronosledger-${Environment}-ingest'
+      Handler: chronosledger.ingest.handler
+      Timeout: 20
+      Role: !GetAtt IngestRole.Arn
+      Environment:
+        Variables:
+          QUEUE_URL: !Ref IngestionQueue
+          WORKFLOW_ARN: !Ref Workflow
+      Events:
+        Queue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt IngestionQueue.Arn
+            BatchSize: 1
+            FunctionResponseTypes: [ReportBatchItemFailures]
+
+  ControlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'chronosledger-${Environment}-control'
+      Handler: chronosledger.control.handler
+      Timeout: 30
+      Role: !GetAtt ControlRole.Arn
+      Environment:
+        Variables:
+          RUN_TABLE: !Ref RunTable
+
+  IngestLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/chronosledger-${Environment}-ingest'
+      RetentionInDays: 14
+
+  ControlLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/chronosledger-${Environment}-control'
+      RetentionInDays: 14
+
+  IngestRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      Policies:
+        - PolicyName: Ingest
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt IngestLogs.Arn
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt LakeBucket.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub '${LakeBucket.Arn}/bronze/*'
+                  - !Sub '${LakeBucket.Arn}/staging/*'
+                  - !Sub '${LakeBucket.Arn}/quarantine/*'
+                  - !Sub '${LakeBucket.Arn}/control/receipts/*'
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub '${LakeBucket.Arn}/staging/*'
+                  - !Sub '${LakeBucket.Arn}/quarantine/*'
+                  - !Sub '${LakeBucket.Arn}/control/receipts/*'
+              - Effect: Allow
+                Action: [sqs:GetQueueAttributes, sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility]
+                Resource: !GetAtt IngestionQueue.Arn
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref Workflow
+
+  ControlRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: 'sts:AssumeRole'}
+      Policies:
+        - PolicyName: Control
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ControlLogs.Arn
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem]
+                Resource: !GetAtt RunTable.Arn
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt LakeBucket.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub '${LakeBucket.Arn}/bronze/*/manifest.json'
+                  - !Sub '${LakeBucket.Arn}/control/receipts/*'
+                  - !Sub '${LakeBucket.Arn}/query-results/warehouse/*'
+              - Effect: Allow
+                Action: athena:GetQueryResults
+                Resource: !Sub 'arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${Warehouse}'
+
+  WorkflowRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - {Effect: Allow, Principal: {Service: states.amazonaws.com}, Action: 'sts:AssumeRole'}
+      Policies:
+        - PolicyName: Warehouse
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt ControlFunction.Arn
+              - Effect: Allow
+                Action: [athena:StartQueryExecution, athena:GetQueryExecution]
+                Resource: !Sub 'arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${Warehouse}'
+              - Effect: Allow
+                Action: athena:GetDataCatalog
+                Resource: !Sub 'arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:datacatalog/AwsDataCatalog'
+              - Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                  - glue:BatchGetPartition
+                  - glue:CreatePartition
+                  - glue:BatchCreatePartition
+                  - glue:UpdateTable
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${Catalog}'
+                  - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${Catalog}/*'
+              - Effect: Allow
+                Action: [s3:GetBucketLocation, s3:ListBucket, s3:ListBucketMultipartUploads]
+                Resource: !GetAtt LakeBucket.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub '${LakeBucket.Arn}/staging/*'
+                  - !Sub '${LakeBucket.Arn}/quarantine/*'
+                  - !Sub '${LakeBucket.Arn}/silver/*'
+                  - !Sub '${LakeBucket.Arn}/gold/*'
+                  - !Sub '${LakeBucket.Arn}/query-results/warehouse/*'
+              - Effect: Allow
+                Action: [s3:PutObject, s3:DeleteObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+                Resource:
+                  - !Sub '${LakeBucket.Arn}/silver/*'
+                  - !Sub '${LakeBucket.Arn}/gold/*'
+                  - !Sub '${LakeBucket.Arn}/query-results/warehouse/*'
+
+  Workflow:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      Role: !GetAtt WorkflowRole.Arn
+      DefinitionUri: statemachine/workflow.asl.json
+      DefinitionSubstitutions:
+        Partition: !Ref AWS::Partition
+        ControlFunctionArn: !GetAtt ControlFunction.Arn
+        AthenaWorkGroup: !Ref Warehouse
+        DatabaseName: !Ref Catalog
+
+  AnalystPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Query ChronosLedger analytical data through the analyst workgroup.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [athena:StartQueryExecution, athena:GetQueryExecution, athena:GetQueryResults, athena:GetWorkGroup]
+            Resource: !Sub 'arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${AnalystWorkGroup}'
+          - Effect: Allow
+            Action: athena:GetDataCatalog
+            Resource: !Sub 'arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:datacatalog/AwsDataCatalog'
+          - Effect: Allow
+            Action: [glue:GetDatabase, glue:GetTable, glue:GetTables]
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog'
+              - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${Catalog}'
+              - !Sub 'arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${Catalog}/*'
+          - Effect: Allow
+            Action: [s3:GetBucketLocation, s3:ListBucket, s3:ListBucketMultipartUploads]
+            Resource: !GetAtt LakeBucket.Arn
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource:
+              - !Sub '${LakeBucket.Arn}/silver/*'
+              - !Sub '${LakeBucket.Arn}/gold/*'
+              - !Sub '${LakeBucket.Arn}/query-results/analyst/*'
+          - Effect: Allow
+            Action: [s3:PutObject, s3:AbortMultipartUpload, s3:ListMultipartUploadParts]
+            Resource: !Sub '${LakeBucket.Arn}/query-results/analyst/*'
+
+  Alerts:
+    Type: AWS::SNS::Topic
+    Condition: NotifyOwner
+    Properties:
+      Subscription:
+        - {Protocol: email, Endpoint: !Ref BudgetEmail}
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: ChronosLedger ingestion messages are visible in the DLQ.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - {Name: QueueName, Value: !GetAtt DeadLetterQueue.QueueName}
+      Period: 60
+      EvaluationPeriods: 1
+      Statistic: Maximum
+      Threshold: 1
+      TreatMissingData: notBreaching
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions: !If [NotifyOwner, [!Ref Alerts], !Ref 'AWS::NoValue']
+
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Condition: NotifyOwner
+    Properties:
+      Budget:
+        BudgetName: !Sub '${AWS::StackName}-monthly'
+        BudgetLimit: {Amount: 10, Unit: USD}
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        CostTypes: {IncludeCredit: false}
+      NotificationsWithSubscribers:
+        - Notification: {ComparisonOperator: GREATER_THAN, NotificationType: ACTUAL, Threshold: 20}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+        - Notification: {ComparisonOperator: GREATER_THAN, NotificationType: ACTUAL, Threshold: 50}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+        - Notification: {ComparisonOperator: GREATER_THAN, NotificationType: ACTUAL, Threshold: 80}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+
+Outputs:
+  LakeBucket: {Value: !Ref LakeBucket}
+  IngestionQueueUrl: {Value: !Ref IngestionQueue}
+  DeadLetterQueueUrl: {Value: !Ref DeadLetterQueue}
+  WorkflowArn: {Value: !Ref Workflow}
+  AthenaWorkGroup: {Value: !Ref Warehouse}
+  AnalystWorkGroup: {Value: !Ref AnalystWorkGroup}
+  AnalystPolicyArn: {Value: !Ref AnalystPolicy}
+  DatabaseName: {Value: !Ref Catalog}
+  RunTableName: {Value: !Ref RunTable}
