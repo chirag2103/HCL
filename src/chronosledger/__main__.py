@@ -31,10 +31,29 @@ FROM fact_order_reconciliation"""
 
 class Project:
     def __init__(self, args):
-        self.session = boto3.Session(profile_name=args.profile, region_name=args.region)
+        config = getattr(args, "config", None)
+        if not config and not args.stack:
+            config = Path(".chronosledger/portfolio.json")
+        if config and not config.is_file():
+            raise InvalidInput(f"Terraform configuration {config} is missing. Run scripts/deploy-terraform.ps1 first.")
+        self.outputs = read_json(config) if config else None
+        if config and (
+            not isinstance(self.outputs, dict) or self.outputs.get("SchemaVersion") != 1
+            or not all(self.outputs.get(key) for key in (
+                "Region", "LakeBucket", "WorkflowArn", "AthenaWorkGroup",
+                "AnalystWorkGroup", "DatabaseName", "RunTableName",
+            ))
+        ):
+            raise InvalidInput("Expected a version 1 ChronosLedger Terraform project configuration")
+        if config and args.region and args.region != self.outputs["Region"]:
+            raise InvalidInput("The requested region differs from the Terraform configuration")
+        self.session = boto3.Session(
+            profile_name=args.profile, region_name=self.outputs["Region"] if config else args.region,
+        )
         self.clients = {}
-        stack = self.client("cloudformation").describe_stacks(StackName=args.stack)["Stacks"][0]
-        self.outputs = {item["OutputKey"]: item["OutputValue"] for item in stack["Outputs"]}
+        if self.outputs is None:
+            stack = self.client("cloudformation").describe_stacks(StackName=args.stack)["Stacks"][0]
+            self.outputs = {item["OutputKey"]: item["OutputValue"] for item in stack["Outputs"]}
         self.bucket = self.outputs["LakeBucket"]
         self.workflow = self.outputs["WorkflowArn"]
 
@@ -80,10 +99,14 @@ def upload(project, args):
             raise InvalidInput(f"Local file has changed since preparation: {source['path']}")
         payloads[file["key"]] = data
     s3 = project.client("s3")
-    for key, data in payloads.items():
+    for index, (key, data) in enumerate(payloads.items(), 1):
         put_immutable(s3, project.bucket, key, data, "text/csv")
+        if getattr(args, "progress", False):
+            print(f"Uploaded file {index}/{len(payloads)}: {key}", file=sys.stderr, flush=True)
     key = f"bronze/{identifier}/manifest.json"
     put_immutable(s3, project.bucket, key, json_bytes(manifest), "application/json")
+    if getattr(args, "progress", False):
+        print(f"Published manifest: {key}", file=sys.stderr, flush=True)
     return {"run_id": identifier, "manifest": key, "files": len(files)}
 
 
@@ -118,6 +141,21 @@ def status(project, identifier, wait, *, on_update=None):
         if time.monotonic() >= deadline:
             raise InvalidInput(f"Timed out waiting for {identifier}")
         time.sleep(3)
+
+
+def watch_status(project, identifier, wait):
+    previous = None
+
+    def show(item):
+        nonlocal previous
+        current = (item["status"], item.get("phase"))
+        if current != previous:
+            state, phase = current
+            suffix = f" / {phase}" if phase and phase != state else ""
+            print(f"{identifier}: {state}{suffix}", file=sys.stderr, flush=True)
+            previous = current
+
+    return status(project, identifier, wait, on_update=show)
 
 
 def resume(project, identifier):
@@ -311,7 +349,9 @@ FROM fact_order_reconciliation WHERE order_id IN ({ids}) ORDER BY order_id"""
 
 def parser():
     root = argparse.ArgumentParser(prog="python -m chronosledger")
-    root.add_argument("--stack", default="chronosledger-dev")
+    deployment = root.add_mutually_exclusive_group()
+    deployment.add_argument("--stack", help="Read outputs from an existing legacy CloudFormation stack")
+    deployment.add_argument("--config", type=Path)
     root.add_argument("--profile")
     root.add_argument("--region")
     cmds = root.add_subparsers(dest="command", required=True)
@@ -322,6 +362,8 @@ def parser():
     build.add_argument("--seed", default=42, type=int)
     cmds.add_parser("fixture").add_argument("--output", required=True, type=Path)
     cmds.add_parser("bootstrap")
+    publish = cmds.add_parser("publish-dashboard")
+    publish.add_argument("--run-id", required=True)
     live = cmds.add_parser("live-demo", help="Run isolated fixture batches and show a live board")
     live.add_argument("--output-dir", type=Path, default=Path("reports/live-demo"))
     live.add_argument("--open", dest="open_browser", action="store_true")
@@ -331,11 +373,13 @@ def parser():
     send.add_argument("--batch-dir", required=True, type=Path)
     send.add_argument("--run-id", required=True)
     send.add_argument("--after-run")
+    send.add_argument("--progress", action="store_true")
     for name in ("status", "resume", "probe", "report"):
         sub = cmds.add_parser(name)
         sub.add_argument("--run-id", required=True)
         if name == "status":
             sub.add_argument("--wait", action="store_true")
+            sub.add_argument("--progress", action="store_true")
         if name == "report":
             sub.add_argument("--audit", type=Path)
             sub.add_argument("--phase", choices=("batch1", "batch2"))
@@ -362,7 +406,22 @@ def execute(args):
     if action == "live-demo" and args.stack == "chronosledger-demo":
         raise InvalidInput("Use a development stack to keep fixtures out of the full Olist demo stack")
     project = Project(args)
+    if action == "publish-dashboard":
+        item = project.store().get(run_id(args.run_id))
+        if not item or item["status"] != "SUCCEEDED" or not project.outputs.get("DashboardUrl"):
+            raise InvalidInput("Choose a successful run from a Terraform deployment with hosting enabled")
+        response = project.client("lambda").invoke(
+            FunctionName=project.outputs["PublishFunction"],
+            Payload=json_bytes({"action": "promote", "run_id": args.run_id, "attempt": int(item["attempt"])}),
+        )
+        with response["Payload"] as body:
+            result = decode_json(body.read())
+        if response.get("FunctionError"):
+            raise InvalidInput(result.get("errorMessage", "Dashboard publishing failed"))
+        return result
     if action == "live-demo":
+        if project.outputs.get("DashboardUrl"):
+            raise InvalidInput("Use an isolated development environment for synthetic fixtures")
         return live_demo(project, args)
     if action == "bootstrap":
         athena = project.athena()
@@ -370,6 +429,8 @@ def execute(args):
     if action == "upload":
         return upload(project, args)
     if action == "status":
+        if args.progress:
+            return watch_status(project, args.run_id, args.wait)
         return status(project, args.run_id, args.wait)
     if action == "resume":
         return resume(project, args.run_id)

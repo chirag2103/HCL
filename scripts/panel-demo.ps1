@@ -11,11 +11,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Repo = Split-Path -Parent $PSScriptRoot
-$Stack = "chronosledger-$Environment"
-$Cloud = @('--stack', $Stack, '--profile', $Profile, '--region', $Region)
+$Config = Join-Path $Repo ".chronosledger/$Environment.json"
+$Cloud = @('--config', $Config, '--profile', $Profile, '--region', $Region)
 $AwsOptions = @('--profile', $Profile, '--region', $Region, '--no-cli-pager')
 $Python = Join-Path $Repo '.venv/Scripts/python.exe'
-$Sam = Join-Path $Repo '.venv/Scripts/sam.exe'
 $Batches = Join-Path $Repo 'data/olist-batches'
 $Audit = Join-Path $Batches 'audit.json'
 
@@ -45,31 +44,19 @@ try {
     }
 
     if ($Mode -eq 'Prepare') {
-        if (-not (Test-Path -LiteralPath $Sam -PathType Leaf)) {
-            $Sam = (Get-Command sam -ErrorAction Stop).Source
-        }
-        & $Sam build --profile $Profile --region $Region
-        if ($LASTEXITCODE) { throw 'SAM build failed.' }
-        $deploy = @('--stack-name', $Stack, '--resolve-s3', '--profile', $Profile, '--region', $Region,
-            '--capabilities', 'CAPABILITY_IAM', '--parameter-overrides', "Environment=$Environment",
-            '--no-confirm-changeset', '--no-fail-on-empty-changeset')
-        & $Sam deploy @deploy
-        if ($LASTEXITCODE) { throw "SAM deployment failed for $Stack." }
-        Invoke-Chronos bootstrap | Out-Null
-        Write-Host "$Stack is deployed and the Athena tables are ready."
+        & (Join-Path $PSScriptRoot 'deploy-terraform.ps1') -Environment $Environment -Profile $Profile -Region $Region -NoDashboard:($Environment -ne 'portfolio')
         return
     }
 
-    $stackOutputs = Invoke-PanelAws cloudformation describe-stacks --stack-name $Stack --query 'Stacks[0].Outputs' --output json | ConvertFrom-Json
-    $outputs = @{}
-    foreach ($entry in $stackOutputs) { $outputs[$entry.OutputKey] = $entry.OutputValue }
+    if (-not (Test-Path -LiteralPath $Config)) { throw "Prepare the Terraform environment $Environment first." }
+    $outputs = Get-Content -Raw -LiteralPath $Config | ConvertFrom-Json
     $workflow = $outputs.WorkflowArn
     if (-not $workflow -or -not $outputs.DeadLetterQueueUrl) {
-        throw "Run Prepare for $Stack before the demo."
+        throw "Run Prepare for $Environment before the demo."
     }
     $earlier = Invoke-PanelAws stepfunctions list-executions --state-machine-arn $workflow --max-items 1 --query 'executions[].name' --output json | ConvertFrom-Json
     if ($earlier) {
-        throw "$Stack has already started a batch. Prepare a new environment to show the original pending state."
+        throw "$Environment has already started a batch. Prepare a new environment to show the original pending state."
     }
 
     $sessionId = 'panel-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -77,6 +64,8 @@ try {
     New-Item -ItemType Directory -Path $reportDir | Out-Null
     Write-Host "Watch live: https://$Region.console.aws.amazon.com/states/home?region=$Region#/statemachines/view/$workflow"
     Write-Host "Athena workgroup: $($outputs.AthenaWorkGroup)"
+    if ($outputs.DashboardUrl) { Write-Host "Open analytics at $($outputs.DashboardUrl)" }
+    Write-Host "Open $($outputs.OperationsDashboard) in CloudWatch"
 
     $probeId = "$sessionId-poison"
     $probeKey = "bronze/$probeId/payments/part-9999.csv"
@@ -91,8 +80,8 @@ try {
         if ($previous) { $upload += @('--after-run', $previous) }
 
         Write-Host "Running $stage ($runId)"
-        Invoke-Chronos @upload | Out-Null
-        Invoke-Chronos status --run-id $runId --wait | Out-Null
+        Invoke-Chronos @upload --progress | Out-Null
+        Invoke-Chronos status --run-id $runId --wait --progress | Out-Null
         Invoke-Chronos report --run-id $runId --audit $Audit --phase $batch --out $path | Out-Null
         $report = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json
         $previous = $runId
@@ -127,6 +116,21 @@ try {
     $dlqEvidence | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $reportDir 'dlq.json') -Encoding UTF8
     if ($messageFound) { Write-Host "DLQ confirmed: $probeKey" }
     Invoke-Chronos pruning --year 2018 --month 1 --out (Join-Path $reportDir 'pruning.json')
+    if ($outputs.DashboardBucket) {
+        $pruning = Get-Content -Raw -LiteralPath (Join-Path $reportDir 'pruning.json') | ConvertFrom-Json
+        $verification = @{
+            run_id = "$sessionId-replay"
+            replay_verified = $true
+            dlq_verified = $messageFound
+            reduction_pct = $pruning.reduction_pct
+            period = $pruning.period
+            all_months_bytes = $pruning.all_months.bytes_scanned
+            single_month_bytes = $pruning.single_month.bytes_scanned
+        }
+        $verificationPath = Join-Path $reportDir 'verification.json'
+        [IO.File]::WriteAllText($verificationPath, ($verification | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+        Invoke-PanelAws s3api put-object --bucket $outputs.DashboardBucket --key verification.json --body $verificationPath --content-type application/json --cache-control 'public, max-age=30' | Out-Null
+    }
     Write-Host "Reports: $reportDir"
     if (-not $messageFound) { throw "The exact probe message was not observed in the DLQ: $probeKey" }
 } finally {

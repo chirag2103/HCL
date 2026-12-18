@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ChronosLedger | Olist analytics</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="app.js"></script>
+</head>
+<body>
+<main>
+  <header>
+    <div><p class="eyebrow">OLIST ANALYTICS</p><h1>ChronosLedger</h1>
+    <p class="intro">Order reconciliation and delivery performance</p></div>
+    <p id="freshness" class="freshness" role="status">Loading dashboard data</p>
+  </header>
+  <div id="content" hidden>
+    <dl id="totals" class="cards" aria-label="Order totals"></dl>
+    <div class="pair">
+      <section><h2>Reconciliation</h2><p id="recon-caption" class="caption"></p>
+        <div class="table-scroll"><table><thead><tr><th scope="col">Status</th><th scope="col">Batch 1</th><th scope="col">Latest</th><th scope="col">Change</th></tr></thead>
+        <tbody id="statuses"></tbody></table></div>
+      </section>
+      <section><h2>Payment value by method</h2><p class="caption">Includes orphan payments · BRL</p><div id="payments"></div></section>
+    </div>
+    <div class="pair">
+      <section><h2>Monthly order volume</h2><label class="inline">Purchase year <select id="year"></select></label>
+        <div id="trend"></div></section>
+      <section><h2>Data quality and verification</h2><p class="caption">Quarantine counts for the latest upload</p>
+        <div id="quality"></div><div id="verification"></div><div id="pruning"></div></section>
+    </div>
+    <section><h2>State and month explorer</h2>
+      <div class="filters">
+        <label>Purchase month<select id="month"></select></label>
+        <label>Customer state<select id="state"></select></label>
+      </div>
+      <p id="filter-count" class="caption" aria-live="polite"></p>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">State</th><th scope="col">Orders</th><th scope="col">GMV</th><th scope="col">Paid</th><th scope="col">Buyers</th><th scope="col">Mismatch</th><th scope="col">Late delivery</th></tr></thead>
+        <tbody id="monthly"></tbody>
+      </table></div>
+    </section>
+  </div>
+  <footer>Olist Brazilian e-commerce dataset · Aggregate outputs from Amazon Athena</footer>
+</main>
+</body>
+</html>
+

@@ -7,4 +7,11 @@ samconfig.toml
 data/
 reports/
 .env
+.build/
+.chronosledger/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.auto.tfvars
 

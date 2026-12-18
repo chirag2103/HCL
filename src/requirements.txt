@@ -1,1 +1,8 @@
-boto3>=1.40,<2
+# Lambda package dependency versions for Python 3.13.
+boto3==1.45.2
+botocore==1.45.2
+jmespath==1.1.0
+python-dateutil==4.0.0
+s3transfer==0.19.4
+tzdata==2026.6
+urllib3==2.8.1

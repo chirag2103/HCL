@@ -1,0 +1,43 @@
+name: Validate ChronosLedger
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.3"
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pytest -q
+      - run: node --check dashboard/app.js
+      - name: Check PowerShell syntax
+        shell: pwsh
+        run: |
+          foreach ($path in Get-ChildItem scripts -Filter '*.ps1') {
+              $tokens = $null
+              $parseErrors = $null
+              [System.Management.Automation.Language.Parser]::ParseFile($path.FullName, [ref]$tokens, [ref]$parseErrors) | Out-Null
+              if ($parseErrors) { throw ($parseErrors | Out-String) }
+          }
+      - run: terraform fmt -check -recursive infra
+      - run: terraform -chdir=infra/state init -backend=false -input=false -lockfile=readonly
+      - run: terraform -chdir=infra/state validate
+      - run: |
+          python -m pip install --no-compile --target .build/lambda -r src/requirements.txt
+          cp -r src/chronosledger .build/lambda/
+          terraform -chdir=infra/terraform init -backend=false -input=false -lockfile=readonly
+          terraform -chdir=infra/terraform validate
